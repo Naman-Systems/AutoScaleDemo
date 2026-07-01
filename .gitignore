@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.log
+.env
+.DS_Store
+
+# local tooling / assistant config, not part of the project
+.claude/
+
+# planning docs, not meant to be public
+project.md
+prep/
