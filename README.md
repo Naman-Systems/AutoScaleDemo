@@ -1,57 +1,67 @@
 # AutoScaleDemo
 
 A stateless HTTP service, containerized, running behind an nginx load
-balancer, scaled horizontally with Docker Compose. The service itself is
-intentionally trivial — the point of this project is the scaling setup,
-the load generator, and watching the system respond to load in real
-time.
+balancer, scaled horizontally with Docker Compose — built to show, with
+real numbers, what horizontal scaling actually buys you under load.
 
-## What's here
+The service itself is intentionally trivial. The point of this project
+is the scaling setup, the load generator, and watching the system
+respond to load in real time.
 
-- `src/server.ts` — a stateless Node HTTP service with three routes:
-  `GET /` (health check), `GET /work?n=<ms>` (busy-loops for `n`
-  milliseconds to simulate CPU-bound work), `GET /metrics` (instance id,
-  request count, uptime). No per-instance state that would make one
-  instance behave differently from another.
-- `Dockerfile` — multi-stage build, compiles TypeScript then ships a
-  slim runtime image.
-- `docker-compose.yml` — runs the service behind an nginx load balancer.
-  Scale with `docker compose up -d --scale app=N`; nginx picks up the
-  new instances via Docker's DNS without any config changes.
-- `nginx.conf` — resolves the `app` service name dynamically (rather
-  than once at startup) so it keeps distributing traffic correctly as
-  instances are added or removed.
-- `loadgen/loadgen.ts` — a load generator that ramps requests up then
-  down over a configurable duration and prints live p50/p95 latency and
-  error rate.
+## How it fits together
 
-## Running it
+```
+                     ┌────────────┐
+   load generator    │            │
+  ─────────────────▶ │   nginx    │  :3000
+    (ramps rps up,    │ round-robin│
+     then down)       └─────┬──────┘
+                             │
+                 ┌───────────┼───────────┐
+                 ▼           ▼           ▼
+            ┌─────────┐ ┌─────────┐ ┌─────────┐
+            │  app-1  │ │  app-2  │ │  app-3  │   scale with
+            │ :3000   │ │ :3000   │ │ :3000   │   --scale app=N
+            └─────────┘ └─────────┘ └─────────┘
+```
 
-Requires Docker and Node 20+.
+Every instance is identical and stateless — no session affinity, no
+local cache that differs between instances, no reason nginx has to
+remember who it talked to last.
+
+## Quick start
 
 ```bash
 git clone git@github.com:NamanBharsakale/AutoScaleDemo.git
 cd AutoScaleDemo
 npm install
-
-# start the service behind nginx, scaled to 3 instances
 docker compose up -d --build --scale app=3
-
-# in another terminal, fire a load test at it
 npm run loadgen -- --url "http://localhost:3000/work?n=50" --rps 30 --duration 20
 ```
 
-Useful flags for the load generator: `--rps` (peak requests/second),
-`--duration` (seconds, ramps up over the first 30%, holds, ramps down
-over the last 30%), `--url` (target endpoint).
+Full setup, scaling commands, load generator flags, and troubleshooting
+live in **[setup.md](setup.md)**.
 
-Scale up or down at any time with:
+## Project layout
 
-```bash
-docker compose up -d --scale app=<N>
+```
+autoscaledemo/
+├── src/server.ts        stateless service: /, /work, /metrics
+├── loadgen/loadgen.ts    ramping load generator, live p50/p95/error output
+├── tests/                endpoint tests
+├── Dockerfile             multi-stage build
+├── docker-compose.yml    app + nginx, scale with --scale app=N
+├── nginx.conf            dynamic upstream resolution, so scaling just works
+├── setup.md               step-by-step run instructions
+└── README.md              this file
 ```
 
-Run the test suite with `npm test`.
+## The service
+
+- `GET /` — health check
+- `GET /work?n=<ms>` — busy-loops for `n` milliseconds, simulating
+  CPU-bound work so load testing has something real to push against
+- `GET /metrics` — instance id, request count, uptime
 
 ## Load test: one instance vs three
 
@@ -139,8 +149,7 @@ Scaling down is the same command in reverse — `docker compose up -d
 resolver picks up the smaller set on its next DNS refresh, and traffic
 drains to the remaining instance. That part wasn't captured live in this
 run: the dev machine used for testing hit an unrelated Docker/AppArmor
-bug (docker installed via snap, `docker-default` AppArmor profile
-blocking the kill signal to `containerd-shim`) that prevented stopping
+bug (see [setup.md](setup.md#troubleshooting)) that prevented stopping
 *any* running container until the Docker daemon was restarted. The
 mechanism is identical to scale-up, just in reverse — this is a
 dev-environment issue, not a limitation of the compose setup.
@@ -156,8 +165,6 @@ doesn't thrash on brief spikes. Compose can show you *that* scaling up
 helps; HPA is what would make it happen automatically in response to
 real traffic.
 
-This repo doesn't include a Kubernetes config — there's no local cluster
-(minikube/k3s) set up on the dev machine this was built on, and setting
-one up solely to demo an HPA config felt like scope creep for what's
-meant to be a small-to-medium portfolio project. The Compose setup above
-is the primary, fully-working demo.
+This repo doesn't include a Kubernetes config — see
+[setup.md](setup.md#kubernetes) for why. The Compose setup above is the
+primary, fully-working demo.
