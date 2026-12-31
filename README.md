@@ -1,82 +1,100 @@
 # AutoScaleDemo
 
-A stateless HTTP service, containerized, running behind an nginx load
-balancer, scaled horizontally with Docker Compose — built to show, with
-real numbers, what horizontal scaling actually buys you under load.
+![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?logo=node.js&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)
+![Docker Compose](https://img.shields.io/badge/Docker%20Compose-Scaled-2496ED?logo=docker&logoColor=white)
+![Nginx](https://img.shields.io/badge/Nginx-Load%20Balancer-009639?logo=nginx&logoColor=white)
 
-The service itself is intentionally trivial. The point of this project
-is the scaling setup, the load generator, and watching the system
-respond to load in real time.
+> A stateless HTTP service, containerized behind an Nginx load balancer and scaled horizontally with Docker Compose — built to demonstrate, with **real numbers**, what horizontal scaling actually buys you under load.
 
-## How it fits together
+The service itself is intentionally trivial. The point of this project is the scaling setup, the custom load generator, and watching the system respond to traffic in real time.
 
-```
+---
+
+## Table of Contents
+
+- [Architecture](#architecture)
+- [Quick Start](#quick-start)
+- [The Service](#the-service)
+- [Benchmark: 1 Instance vs 3 Instances](#benchmark-1-instance-vs-3-instances)
+  - [Summary Comparison](#summary-comparison)
+  - [Raw Load Test Output](#raw-load-test-output)
+  - [Manual Scale-Down](#manual-scale-down)
+- [Docker Compose vs. Kubernetes HPA](#docker-compose-vs-kubernetes-hpa)
+- [Project Layout](#project-layout)
+
+---
+
+## Architecture
+
+```text
                      ┌────────────┐
    load generator    │            │
   ─────────────────▶ │   nginx    │  :3000
-    (ramps rps up,    │ round-robin│
-     then down)       └─────┬──────┘
-                             │
-                 ┌───────────┼───────────┐
-                 ▼           ▼           ▼
-            ┌─────────┐ ┌─────────┐ ┌─────────┐
-            │  app-1  │ │  app-2  │ │  app-3  │   scale with
-            │ :3000   │ │ :3000   │ │ :3000   │   --scale app=N
-            └─────────┘ └─────────┘ └─────────┘
+    (ramps rps up,   │ round-robin│
+     then down)      └─────┬──────┘
+                           │
+               ┌───────────┼───────────┐
+               ▼           ▼           ▼
+          ┌─────────┐ ┌─────────┐ ┌─────────┐
+          │  app-1  │ │  app-2  │ │  app-3  │   scale with
+          │ :3000   │ │ :3000   │ │ :3000   │   --scale app=N
+          └─────────┘ └─────────┘ └─────────┘
 ```
 
-Every instance is identical and stateless — no session affinity, no
-local cache that differs between instances, no reason nginx has to
-remember who it talked to last.
+Every instance is identical and **stateless** — no session affinity, no divergent local cache, and no reason for Nginx to remember which instance it talked to last. Dynamic DNS resolution in `nginx.conf` lets you scale up or down with zero config edits.
 
-## Quick start
+---
+
+## Quick Start
 
 ```bash
 git clone git@github.com:NamanBharsakale/AutoScaleDemo.git
 cd AutoScaleDemo
 npm install
+
+# Start 3 replicas behind Nginx
 docker compose up -d --build --scale app=3
+
+# Run the ramping load generator
 npm run loadgen -- --url "http://localhost:3000/work?n=50" --rps 30 --duration 20
 ```
 
-Full setup, scaling commands, load generator flags, and troubleshooting
-live in **[setup.md](setup.md)**.
+> Full setup, scaling commands, load generator flags, and troubleshooting live in **[setup.md](setup.md)**.
 
-## Project layout
+---
 
-```
-autoscaledemo/
-├── src/server.ts        stateless service: /, /work, /metrics
-├── loadgen/loadgen.ts    ramping load generator, live p50/p95/error output
-├── tests/                endpoint tests
-├── Dockerfile             multi-stage build
-├── docker-compose.yml    app + nginx, scale with --scale app=N
-├── nginx.conf            dynamic upstream resolution, so scaling just works
-├── setup.md               step-by-step run instructions
-└── README.md              this file
-```
+## The Service
 
-## The service
+| Endpoint | Description |
+| :--- | :--- |
+| `GET /` | Health check |
+| `GET /work?n=<ms>` | Busy-loops for `n` ms, simulating CPU-bound work so load testing has real contention to push against |
+| `GET /metrics` | Returns instance ID, total request count, and uptime |
 
-- `GET /` — health check
-- `GET /work?n=<ms>` — busy-loops for `n` milliseconds, simulating
-  CPU-bound work so load testing has something real to push against
-- `GET /metrics` — instance id, request count, uptime
+---
 
-## Load test: one instance vs three
+## Benchmark: 1 Instance vs 3 Instances
 
-Same load pattern both times: ramp up to 30 requests/second over 20
-seconds, each request doing a 50ms synthetic CPU-bound busy loop
-(`GET /work?n=50`).
+Both tests ran the exact same workload: ramp up to **30 RPS over 20 seconds**, with each request performing a **50ms synthetic CPU-bound busy loop** (`GET /work?n=50`).
 
-### One instance
+### Summary Comparison
 
-A single instance can only process one `/work` request at a time (the
-busy loop blocks the event loop), so at 30 rps against 50ms of work per
-request, the instance is asked for far more throughput than it can give.
-Latency climbs until requests start timing out:
+| Metric | 1 Instance | 3 Instances (`--scale app=3`) |
+| :--- | :--- | :--- |
+| **Peak p50 Latency** | `5006ms` *(hits client timeout)* | `1050ms` |
+| **Peak p95 Latency** | `5021ms` *(hits client timeout)* | `1347ms` |
+| **Peak Error Rate** | `100.0%` *(from t=13s onward)* | `0.0%` |
+| **Recovery on Ramp-Down** | None — pinned at timeout | Recovers to `54ms` p50 |
 
-```
+> **Why it happens:** A single instance can only process one `/work` request at a time because the busy loop blocks the Node.js event loop. At 30 RPS against 50ms of work per request, the queue backs up past the 5s timeout. Scaling to 3 instances roughly triples throughput headroom with zero code changes — Nginx discovers the new containers via DNS round-robin.
+
+### Raw Load Test Output
+
+<details>
+<summary><b>1 Instance — saturates and hits 100% errors</b></summary>
+
+```text
 ramping up to 30 rps against http://localhost:3001/work?n=50 over 20s
 t=1s  sent=1  p50=111ms  p95=111ms  errors=0.0%
 t=2s  sent=7  p50=101ms  p95=104ms  errors=0.0%
@@ -101,17 +119,12 @@ t=20s  sent=28  p50=5004ms  p95=5005ms  errors=100.0%
 load test complete
 ```
 
-p50 latency goes from ~100ms to over 5 seconds (the load generator's
-request timeout), and the error rate hits 100% once the queue backs up
-past that timeout.
+</details>
 
-### Same test, scaled to three instances
+<details>
+<summary><b>3 Instances — 0% errors and clean recovery</b></summary>
 
-Scaled the same stack up with `docker compose up -d --scale app=3` (no
-code or config changes, nginx picks up the new instances via DNS
-round-robin) and reran the identical load pattern:
-
-```
+```text
 ramping up to 30 rps against http://localhost:3001/work?n=50 over 20s
 t=1s  sent=2  p50=91ms  p95=91ms  errors=0.0%
 t=2s  sent=7  p50=79ms  p95=94ms  errors=0.0%
@@ -136,35 +149,44 @@ t=20s  sent=3  p50=54ms  p95=56ms  errors=0.0%
 load test complete
 ```
 
-Zero errors throughout, and while there's still queuing under sustained
-30 rps against roughly 3x50ms=150ms of combined capacity per second
-(peak p50 around 1050ms), latency recovers to double digits as the ramp
-tails off, instead of pinning at the timeout. Three instances give the
-service roughly 3x the throughput headroom of one.
+</details>
 
-### Manual scale-down
+### Manual Scale-Down
 
-Scaling down is the same command in reverse — `docker compose up -d
---scale app=1` — and Compose stops the extra containers, nginx's
-resolver picks up the smaller set on its next DNS refresh, and traffic
-drains to the remaining instance. That part wasn't captured live in this
-run: the dev machine used for testing hit an unrelated Docker/AppArmor
-bug (see [setup.md](setup.md#troubleshooting)) that prevented stopping
-*any* running container until the Docker daemon was restarted. The
-mechanism is identical to scale-up, just in reverse — this is a
-dev-environment issue, not a limitation of the compose setup.
+Scaling down uses the same command in reverse:
 
-## Compose vs. Kubernetes HPA
+```bash
+docker compose up -d --scale app=1
+```
 
-Docker Compose doesn't auto-scale on its own — every `--scale` above
-was a manual command. What Kubernetes' `HorizontalPodAutoscaler` adds on
-top of that is a control loop: it watches a metric (CPU utilization
-against the pod's resource request, typically) and automatically
-adjusts replica count within a min/max range, with a cooldown so it
-doesn't thrash on brief spikes. Compose can show you *that* scaling up
-helps; HPA is what would make it happen automatically in response to
-real traffic.
+Compose stops the extra containers, Nginx's resolver picks up the smaller upstream set on its next DNS refresh, and traffic drains to the remaining instance.
 
-This repo doesn't include a Kubernetes config — see
-[setup.md](setup.md#kubernetes) for why. The Compose setup above is the
-primary, fully-working demo.
+> *Note:* Live scale-down output wasn't captured during testing due to an unrelated Docker/AppArmor bug on the dev machine (see [setup.md](setup.md#troubleshooting)) that blocked stopping any container until the daemon restarted. The mechanism is identical to scale-up in reverse.
+
+---
+
+## Docker Compose vs. Kubernetes HPA
+
+Docker Compose doesn't auto-scale on its own — every `--scale` above is manual. A Kubernetes `HorizontalPodAutoscaler` (HPA) adds an automated control loop on top:
+
+- Watches a target metric (typically CPU utilization against the pod's resource request).
+- Automatically adjusts replica counts within a configured `min`/`max` range.
+- Applies cooldown windows to avoid thrashing on brief traffic spikes.
+
+Compose demonstrates **that** horizontal scaling relieves load; HPA is what makes it happen **automatically** in production. *(See [setup.md](setup.md#kubernetes) for why Kubernetes manifests aren't included here.)*
+
+---
+
+## Project Layout
+
+```text
+autoscaledemo/
+├── src/server.ts        # Stateless HTTP service: /, /work, /metrics
+├── loadgen/loadgen.ts   # Ramping load generator with live p50/p95/error output
+├── tests/               # Endpoint tests
+├── Dockerfile           # Multi-stage container build
+├── docker-compose.yml   # App + Nginx stack (scale with --scale app=N)
+├── nginx.conf           # Dynamic DNS upstream resolution
+├── setup.md             # Step-by-step run instructions & troubleshooting
+└── README.md            # This file
+```
